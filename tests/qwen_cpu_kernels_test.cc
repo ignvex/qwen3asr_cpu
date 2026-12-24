@@ -10,6 +10,8 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -1022,4 +1024,35 @@ QASR_TEST(QwenArgmaxMatvecBf16MatchesReference) {
     const int actual = qwen_argmax_matvec_bf16(x.data(), weights_bf16.data(), in_dim, out_dim,
                                                nullptr, 0.0f);
     QASR_EXPECT_EQ(actual, expected);
+}
+QASR_TEST(QwenPenaltyArgmaxPreservesLowestId) {
+    // Zero transformer layers isolate the final RMS norm and BF16 projection.
+    std::unique_ptr<qwen_ctx_t, decltype(&qwen_free)> ctx(
+        static_cast<qwen_ctx_t *>(std::calloc(1, sizeof(qwen_ctx_t))), qwen_free);
+    QASR_EXPECT(ctx != nullptr);
+    ctx->config.dec_hidden = ctx->config.dec_head_dim = 2;
+    ctx->config.dec_heads = ctx->config.dec_kv_heads = 1;
+    ctx->config.dec_intermediate = 2;
+    ctx->config.dec_rope_theta = 10000.0f;
+    ctx->config.vocab_size = 4;
+    ctx->kv_cache_max = 8;
+    float x[] = {1, 1};
+    std::uint16_t weights[] = {0x4000, 0, 0x3f80, 0, 0x4080, 0, 0, 0};
+    ctx->decoder.norm = x;
+    ctx->decoder.tok_embeddings_bf16 = weights;
+    ctx->decode_repetition_penalty = 2;
+    ctx->rep_pen_ring[0] = 2;
+    ctx->rep_pen_ring[1] = 0;
+    ctx->rep_pen_ring[2] = 2;
+    ctx->rep_pen_ring_pos = ctx->rep_pen_ring_count = 3;
+    // Scores [2,1,4,0] become [1,1,1,0].
+    QASR_EXPECT_EQ(qwen_decoder_forward(ctx.get(), x), 0);
+    weights[0] = 0;
+    QASR_EXPECT_EQ(qwen_decoder_forward(ctx.get(), x), 1);
+    weights[0] = 0xbf80;
+    weights[2] = 0xc000;
+    weights[4] = 0xbf80;
+    weights[6] = 0xc040;
+    // Negative scores are multiplied. [-2,-2,-4,-3] ties at 0.
+    QASR_EXPECT_EQ(qwen_decoder_forward(ctx.get(), x), 0);
 }

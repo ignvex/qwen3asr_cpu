@@ -175,25 +175,9 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
         }
     }
 
-    /* Build suffix_max for argmax early termination. Pure C, no SIMD —
-     * ~450ms single-thread for vocab=151936 hidden=1024 on a typical CPU.
-     * Falls back to NULL on alloc failure, in which case argmax runs
-     * unoptimised (correct but no early stop). */
-    dec->tok_embed_suffix_max = qwen_compute_suffix_max_bf16(
-        dec->tok_embeddings_bf16, cfg->vocab_size, cfg->dec_hidden);
-    if (!dec->tok_embed_suffix_max) {
-        fprintf(stderr, "decoder: suffix_max alloc failed (vocab=%d), argmax "
-                        "early termination disabled\n", cfg->vocab_size);
-    }
-
+    /* All inference paths pass L1_x=0, disabling argmax early exit. */
+    dec->tok_embed_suffix_max = NULL;
     dec->lm_head_suffix_max = NULL;
-    if (dec->lm_head_bf16) {
-        dec->lm_head_suffix_max = qwen_compute_suffix_max_bf16(
-            dec->lm_head_bf16, cfg->classify_num, cfg->dec_hidden);
-        if (!dec->lm_head_suffix_max) {
-            fprintf(stderr, "decoder: lm_head suffix_max alloc failed\n");
-        }
-    }
 
     return 0;
 }
@@ -801,6 +785,10 @@ static void ensure_dec_buffers(qwen_ctx_t *ctx) {
     ctx->dec_rope_sin = (float *)malloc(head_dim * sizeof(float));
 }
 
+static int compare_token_ids(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b; /* valid nonnegative IDs */
+}
+
 int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
     qwen_decoder_t *dec = &ctx->decoder;
     const qwen_config_t *cfg = &ctx->config;
@@ -902,10 +890,6 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
                        ctx->rep_pen_ring_count > 0);
 
     if (need_logits) {
-        /* Compute L1_x once for argmax early-termination upper bound.
-         * Cheap (~5us scalar, sub-us AVX2) vs ~0.5-1ms argmax. */
-        float L1_x = qwen_l1_norm_f32(x, dim);
-
         /* Lazy-allocate logits buffer */
         if (!ctx->dec_logits_buf) {
             ctx->dec_logits_buf = (float *)malloc((size_t)cfg->vocab_size * sizeof(float));
@@ -919,47 +903,43 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
         qwen_matmul_t_bf16(ctx->dec_logits_buf, x, dec->tok_embeddings_bf16,
                            1, dim, cfg->vocab_size);
 
-        /* Frequency-scaled repetition penalty: penalize each recent token
-         * by base_pen ^ min(freq, 10).  Tokens appearing many times in
-         * the ring buffer get exponentially stronger penalty, decisively
-         * breaking period-2 and other short-cycle degenerate loops. */
+        int sampling = ctx->decode_temperature > 0.01f;
+        int best_id = 0, cursor = 0;
+        float best_val = -INFINITY;
         if (ctx->decode_repetition_penalty > 1.001f && ctx->rep_pen_ring_count > 0) {
-            float base_pen = ctx->decode_repetition_penalty;
-            /* Build frequency table of tokens in ring buffer */
-            int freq_tokens[QWEN_REP_PEN_RING_SIZE];
-            int freq_counts[QWEN_REP_PEN_RING_SIZE];
-            int n_unique = 0;
-            for (int r = 0; r < ctx->rep_pen_ring_count; r++) {
-                int ring_idx = (ctx->rep_pen_ring_pos - 1 - r) & (QWEN_REP_PEN_RING_SIZE - 1);
-                int tid = ctx->rep_pen_ring[ring_idx];
-                if (tid < 0 || tid >= cfg->vocab_size) continue;
-                int found = 0;
-                for (int d = 0; d < n_unique; d++) {
-                    if (freq_tokens[d] == tid) { freq_counts[d]++; found = 1; break; }
-                }
-                if (!found) {
-                    freq_tokens[n_unique] = tid;
-                    freq_counts[n_unique] = 1;
-                    n_unique++;
-                }
+            /* Sort the small history so greedy selection consumes logits in
+             * index order. Equal scores retain the first (lowest) token ID. */
+            int ids[QWEN_REP_PEN_RING_SIZE];
+            int count = 0;
+            for (int r = 0; r < ctx->rep_pen_ring_count; ++r) {
+                int idx = (ctx->rep_pen_ring_pos - 1 - r) & (QWEN_REP_PEN_RING_SIZE - 1);
+                int tid = ctx->rep_pen_ring[idx];
+                if (tid >= 0 && tid < cfg->vocab_size) ids[count++] = tid;
             }
-            /* Apply penalty: pen = base_pen ^ min(count, 10) */
-            for (int d = 0; d < n_unique; d++) {
-                int tid = freq_tokens[d];
-                int cnt = freq_counts[d];
-                if (cnt > 10) cnt = 10;
+            qsort(ids, (size_t)count, sizeof(*ids), compare_token_ids);
+            for (int d = 0; d < count;) {
+                int tid = ids[d];
+                int start = d++;
+                while (d < count && ids[d] == tid) ++d;
                 float pen = 1.0f;
-                for (int p = 0; p < cnt; p++) pen *= base_pen;
-                if (ctx->dec_logits_buf[tid] > 0)
-                    ctx->dec_logits_buf[tid] /= pen;
-                else
-                    ctx->dec_logits_buf[tid] *= pen;
+                for (int p = 0; p < d - start && p < 10; ++p)
+                    pen *= ctx->decode_repetition_penalty;
+                float score = ctx->dec_logits_buf[tid];
+                score = score > 0 ? score / pen : score * pen;
+                if (sampling) {
+                    ctx->dec_logits_buf[tid] = score;
+                } else {
+                    for (; cursor < tid; ++cursor) {
+                        float v = ctx->dec_logits_buf[cursor];
+                        if (v > best_val) { best_val = v; best_id = cursor; }
+                    }
+                    if (score > best_val) { best_val = score; best_id = tid; }
+                    cursor = tid + 1;
+                }
             }
         }
 
-        /* If temperature > 0: apply temp scaling + top-k/top-p + sample.
-         * Otherwise: argmax over (possibly penalized) logits. */
-        if (ctx->decode_temperature > 0.01f) {
+        if (sampling) {
             /* Apply temperature */
             float inv_temp = 1.0f / ctx->decode_temperature;
             for (int i = 0; i < cfg->vocab_size; i++)
@@ -1022,10 +1002,8 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
             return top_idx[0];
         }
 
-        /* Penalty-only (temp=0): argmax over penalized logits */
-        int best_id = 0;
-        float best_val = ctx->dec_logits_buf[0];
-        for (int i = 1; i < cfg->vocab_size; i++) {
+        /* Remaining unpenalized suffix. */
+        for (int i = cursor; i < cfg->vocab_size; i++) {
             if (ctx->dec_logits_buf[i] > best_val) {
                 best_val = ctx->dec_logits_buf[i];
                 best_id = i;
