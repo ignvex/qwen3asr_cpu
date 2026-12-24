@@ -253,10 +253,7 @@ static float mel_to_hertz(float mels) {
     return freq;
 }
 
-static float *build_mel_filters(void) {
-    float *filters = (float *)calloc((size_t)N_MEL * N_FREQ, sizeof(float));
-    if (!filters) return NULL;
-
+static void build_mel_filters(float *filters) {
     float fft_freqs[N_FREQ];
     for (int i = 0; i < N_FREQ; i++)
         fft_freqs[i] = (float)i * ((float)SAMPLE_RATE / 2.0f) / (float)(N_FREQ - 1);
@@ -285,7 +282,127 @@ static float *build_mel_filters(void) {
             filters[(size_t)m * N_FREQ + f] = val * enorm;
         }
     }
-    return filters;
+}
+
+typedef struct { float re, im; } fft_complex;
+static float window[WIN_LENGTH], mel_filters[N_MEL * N_FREQ];
+static int first_bin[N_MEL], end_bin[N_MEL];
+static fft_complex roots[N_FFT];
+/* The legacy float-angle table leaks a small amount of energy into
+ * quiet bins. Log compression magnifies that difference. */
+static float legacy_cos[N_FREQ][N_FFT], legacy_sin[N_FREQ][N_FFT];
+
+static void init_mel_tables(void) {
+    build_mel_filters(mel_filters);
+    for (int k = 0; k < N_FREQ; ++k) {
+        for (int n = 0; n < N_FFT; ++n) {
+            float angle = 2.0f * (float)M_PI * (float)k * (float)n / (float)N_FFT;
+            legacy_cos[k][n] = cosf(angle);
+            legacy_sin[k][n] = sinf(angle);
+        }
+    }
+    for (int m = 0; m < N_MEL; ++m) {
+        const float *row = mel_filters + m * N_FREQ;
+        int start = 0, end = N_FREQ;
+        while (start < end && row[start] == 0) ++start;
+        while (end > start && row[end - 1] == 0) --end;
+        first_bin[m] = start;
+        end_bin[m] = end;
+    }
+    for (int i = 0; i < WIN_LENGTH; ++i)
+        window[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)WIN_LENGTH));
+    for (int i = 0; i < N_FFT; ++i) {
+        double angle = -2.0 * M_PI * i / N_FFT;
+        roots[i].re = (float)cos(angle);
+        roots[i].im = (float)sin(angle);
+    }
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK init_mel_once(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once; (void)param; (void)context;
+    init_mel_tables();
+    return TRUE;
+}
+#endif
+
+static inline fft_complex rotate(fft_complex x, int phase) {
+    fft_complex w = roots[phase];
+    fft_complex y = {x.re*w.re - x.im*w.im, x.re*w.im + x.im*w.re};
+    return y;
+}
+
+/* Cooley-Tukey for 200 = 2^3 * 5^2 packed complex samples. Each
+ * butterfly reads all its inputs before overwriting the same slots. */
+static void fft_packed(fft_complex *out, const fft_complex *in, int n, int stride) {
+    if (n == 1) { *out = *in; return; }
+    int radix = n % 2 == 0 ? 2 : 5;
+    int part = n / radix;
+    for (int j = 0; j < radix; ++j)
+        fft_packed(out + j*part, in + j*stride, part, stride*radix);
+    for (int k = 0; k < part; ++k) {
+        fft_complex a = out[k];
+        if (radix == 2) {
+            fft_complex b = rotate(out[k+part], k*(N_FFT/n));
+            out[k].re = a.re + b.re;
+            out[k].im = a.im + b.im;
+            out[k+part].re = a.re - b.re;
+            out[k+part].im = a.im - b.im;
+        } else {
+            fft_complex tmp[5];
+            for (int i = 0; i < 5; ++i) {
+                int phase = (k + i*part)*(N_FFT/n);
+                tmp[i] = a;
+                for (int j = 1; j < 5; ++j) {
+                    fft_complex b = rotate(out[k+j*part], (phase*j) % N_FFT);
+                    tmp[i].re += b.re;
+                    tmp[i].im += b.im;
+                }
+            }
+            for (int i = 0; i < 5; ++i) out[k+i*part] = tmp[i];
+        }
+    }
+}
+
+static void frame_power(const float *samples, float *power) {
+    enum { half = N_FFT / 2 };
+    fft_complex pairs[half], spectrum[half];
+    float windowed[N_FFT];
+    for (int i = 0; i < N_FFT; ++i) windowed[i] = samples[i] * window[i];
+    for (int i = 0; i < half; ++i) {
+        pairs[i].re = windowed[2*i];
+        pairs[i].im = windowed[2*i+1];
+    }
+    fft_packed(spectrum, pairs, half, 1);
+    /* Recover even and odd transforms from Z[k] and conj(Z[-k]).
+     * Keep the original unnormalized 400-point grid, including Nyquist. */
+    for (int k = 0; k <= half; ++k) {
+        fft_complex a = spectrum[k % half], b = spectrum[(half-k) % half];
+        fft_complex odd = {a.im + b.im, b.re - a.re};
+        fft_complex t = rotate(odd, k);
+        float re = (a.re + b.re + t.re)*0.5f;
+        float im = (a.im - b.im + t.im)*0.5f;
+        power[k] = re*re + im*im;
+    }
+    float energy = 0;
+    for (int i = 0; i < half; ++i)
+        energy += pairs[i].re*pairs[i].re + pairs[i].im*pairs[i].im;
+    if (energy == 0) return;
+    /* Only correct quiet bins, prioritizing high frequencies where the
+     * legacy float angle had the largest rounding error. The power cutoff
+     * grows quadratically with frequency, with a floor near DC. Cap the
+     * extra dot products per frame even for nearly pure tones. */
+    int budget = 160;
+    for (int k = half-1; k > 0 && budget; --k) {
+        if (power[k] >= energy * 0.009f * (float)(k*k + 100) / (half*half)) continue;
+        --budget;
+        float re = 0, im = 0;
+        for (int i = 0; i < N_FFT; ++i) {
+            re += windowed[i] * legacy_cos[k][i];
+            im += windowed[i] * legacy_sin[k][i];
+        }
+        power[k] = re*re + im*im;
+    }
 }
 
 /* ========================================================================
@@ -293,6 +410,16 @@ static float *build_mel_filters(void) {
  * ======================================================================== */
 
 float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames) {
+    if (!samples || !out_frames || n_samples < HOP_LENGTH ||
+        n_samples > INT_MAX - N_FFT || (size_t)n_samples + N_FFT > SIZE_MAX / sizeof(float))
+        return NULL;
+#ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, init_mel_once, NULL, NULL)) return NULL;
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&once, init_mel_tables) != 0) return NULL;
+#endif
     int n_fft = N_FFT;
     int n_freqs = N_FREQ;
     int pad_len = n_fft / 2; /* center=True padding (reflect) */
@@ -300,6 +427,7 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
     /* Reflect-pad the signal */
     int padded_len = n_samples + 2 * pad_len;
     float *padded = (float *)malloc(padded_len * sizeof(float));
+    if (!padded) return NULL;
     for (int i = 0; i < pad_len; i++) {
         int src = pad_len - i;
         padded[i] = (src < n_samples) ? samples[src] : 0.0f;
@@ -310,60 +438,21 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
         padded[pad_len + n_samples + i] = (src >= 0) ? samples[src] : 0.0f;
     }
 
-    int n_frames_total = (padded_len - n_fft) / HOP_LENGTH + 1;
-    int n_frames = n_frames_total - 1; /* drop last frame */
-    if (n_frames <= 0) {
-        fprintf(stderr, "qwen_mel_spectrogram: audio too short (%d samples)\n", n_samples);
-        free(padded);
-        return NULL;
-    }
-
-    float *mel_filters = build_mel_filters();
-    if (!mel_filters) { free(padded); return NULL; }
-
-    /* Periodic Hann window */
-    float window[WIN_LENGTH];
-    for (int i = 0; i < WIN_LENGTH; i++)
-        window[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)WIN_LENGTH));
-
-    /* Precompute DFT tables */
-    float *dft_cos = (float *)malloc((size_t)N_FREQ * N_FFT * sizeof(float));
-    float *dft_sin = (float *)malloc((size_t)N_FREQ * N_FFT * sizeof(float));
-    for (int k = 0; k < N_FREQ; k++) {
-        for (int n = 0; n < N_FFT; n++) {
-            float angle = 2.0f * (float)M_PI * (float)k * (float)n / (float)N_FFT;
-            dft_cos[k * N_FFT + n] = cosf(angle);
-            dft_sin[k * N_FFT + n] = sinf(angle);
-        }
-    }
+    int n_frames = n_samples / HOP_LENGTH; /* drop last frame */
 
     /* First pass: compute mel values and find global max.
      * Store as [n_frames, N_MEL] temporarily for convenient max search. */
-    float *mel_tmp = (float *)calloc(n_frames * N_MEL, sizeof(float));
-    float windowed[N_FFT];
+    float *mel_tmp = (float *)malloc((size_t)n_frames * N_MEL * sizeof(float));
+    if (!mel_tmp) { free(padded); return NULL; }
     float power[N_FREQ];
     float global_max = -1e30f;
 
     for (int t = 0; t < n_frames; t++) {
-        int start = t * HOP_LENGTH;
-        for (int i = 0; i < N_FFT; i++)
-            windowed[i] = padded[start + i] * window[i];
-
-        for (int k = 0; k < n_freqs; k++) {
-            float re = 0, im = 0;
-            const float *cos_row = dft_cos + k * N_FFT;
-            const float *sin_row = dft_sin + k * N_FFT;
-            for (int n = 0; n < N_FFT; n++) {
-                re += windowed[n] * cos_row[n];
-                im += windowed[n] * sin_row[n];
-            }
-            power[k] = re * re + im * im;
-        }
-
+        frame_power(padded + t * HOP_LENGTH, power);
         for (int m = 0; m < N_MEL; m++) {
             float sum = 0.0f;
             const float *filt = mel_filters + (size_t)m * n_freqs;
-            for (int k = 0; k < n_freqs; k++) sum += filt[k] * power[k];
+            for (int k = first_bin[m]; k < end_bin[m]; k++) sum += filt[k] * power[k];
             if (sum < 1e-10f) sum = 1e-10f;
             float val = log10f(sum);
             mel_tmp[t * N_MEL + m] = val;
@@ -374,6 +463,7 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
     /* Second pass: clamp with dynamic max and normalize.
      * Output layout: [N_MEL, n_frames] for Conv2D compatibility. */
     float *mel = (float *)malloc((size_t)N_MEL * n_frames * sizeof(float));
+    if (!mel) { free(mel_tmp); free(padded); return NULL; }
     float min_val = global_max - 8.0f;
 
     for (int t = 0; t < n_frames; t++) {
@@ -386,10 +476,7 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
     }
 
     free(mel_tmp);
-    free(dft_cos);
-    free(dft_sin);
     free(padded);
-    free(mel_filters);
 
     *out_frames = n_frames;
     return mel;

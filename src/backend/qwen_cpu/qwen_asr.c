@@ -1462,6 +1462,13 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
 
     if (qwen_should_cancel(ctx)) return qwen_alloc_empty_text();
 
+    /* Avoid hallucinations on empty captures without dropping short speech. */
+    if (n_samples >= 0 && n_samples < 3 * QWEN_SAMPLE_RATE / 10) {
+        int i = 0;
+        while (i < n_samples && samples[i] == 0.0f) ++i;
+        if (i == n_samples) return qwen_alloc_empty_text();
+    }
+
     const float *audio_samples = samples;
     int audio_n_samples = n_samples;
     float *compacted_samples = NULL;
