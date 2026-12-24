@@ -2,6 +2,7 @@
 #include "qasr/service/realtime.h"
 #include "qasr/audio/audio_convert.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <charconv>
@@ -58,6 +59,7 @@ extern "C" {
 #endif
 
 #include "qasr/runtime/model_bridge.h"
+#include "qasr/runtime/job_pool.h"
 #include "qasr/engine/asr_engine.h"
 #include "qasr/engine/cpu_asr_engine.h"
 #include "qasr/scheduler/scheduler.h"
@@ -383,7 +385,29 @@ namespace fs = std::filesystem;
 using Json = qasr::Json;
 #endif
 
-constexpr std::size_t kHttpWorkerQueueLimit = 64;
+constexpr std::size_t kHttpWorkerQueueLimit = 32;
+constexpr int kCpuCapacity = 33;  // One active inference and up to 32 waiting.
+
+// Reserve before file conversion or session creation. A job owns its slot
+// through cancellation, completion or post-stop reconciliation.
+class CpuAdmission {
+    std::shared_ptr<std::atomic<int>> available_;
+public:
+    explicit CpuAdmission(int capacity = kCpuCapacity)
+        : available_(std::make_shared<std::atomic<int>>(capacity)) {}
+    using Slot = std::shared_ptr<void>;
+    Slot TryReserve(int count = 1) {
+        int left = available_->load();
+        while (left >= count) {
+            if (available_->compare_exchange_weak(left, left - count)) {
+                return Slot(available_.get(), [counter = available_, count](void *) {
+                    counter->fetch_add(count);
+                });
+            }
+        }
+        return {};
+    }
+};
 constexpr std::size_t kMaxRealtimeSessions = 64;
 constexpr std::int64_t kAsyncJobCleanupIntervalSeconds = 60;
 constexpr std::int64_t kCompletedAsyncJobTtlSeconds = 3600;
@@ -444,6 +468,8 @@ int StatusToHttpCode(const Status & status) {
             return 404;
         case StatusCode::kFailedPrecondition:
             return 412;
+        case StatusCode::kResourceExhausted:
+            return 503;
         case StatusCode::kUnimplemented:
             return 501;
         default:
@@ -1053,6 +1079,7 @@ public:
         return nullptr;
     }
 
+    std::mutex cpu_inference;
     float temperature() const noexcept { return config_.temperature; }
     int verbosity() const noexcept { return config_.verbosity; }
     BackendKind backendKind() const noexcept { return backendKind_; }
@@ -1074,7 +1101,7 @@ private:
                                     const ModelDecodeOptions & decode,
                                     const fs::path & audio_path) {
         AsrRunResult result;
-        qwen_verbose = config_.verbosity;
+        std::lock_guard<std::mutex> inference(cpu_inference);
         ctx->stream_max_new_tokens = decode.stream_max_new_tokens;
         if (decode.stream_chunk_sec > 0.0f) ctx->stream_chunk_sec = decode.stream_chunk_sec;
         float temp = decode.temperature >= 0.0f
@@ -1123,7 +1150,7 @@ private:
                                         const ModelDecodeOptions & decode,
                                         const std::vector<float> & samples) {
         AsrRunResult result;
-        qwen_verbose = config_.verbosity;
+        std::lock_guard<std::mutex> inference(cpu_inference);
         ctx->stream_max_new_tokens = decode.stream_max_new_tokens;
         float temp = decode.temperature >= 0.0f
             ? decode.temperature
@@ -1603,6 +1630,7 @@ static bool EndsWithBoundary(std::string_view text) {
 }
 
 struct RealtimeSession {
+    CpuAdmission::Slot slot;
     std::mutex mu;
     std::string id;
     std::string model;
@@ -2196,6 +2224,7 @@ static EndpointMode ParseEndpointMode() {
 }
 
 struct HostCaptureSession {
+    CpuAdmission::Slot slot;
     std::string id;
     std::string backend;
     std::string device;
@@ -3948,6 +3977,7 @@ int RunServer(const ServerConfig & config) {
      * Future: separate facades for batch vs realtime when different
      * models are needed (--realtime-model-dir != --model-dir). */
     std::unique_ptr<ServerAsrFacade> facade_ = std::make_unique<ServerAsrFacade>();
+    qwen_verbose = config.verbosity;
     const Status facade_status = facade_->Initialize(config);
     if (!facade_status.ok()) {
         std::fprintf(stderr, "model load failed: %s\n",
@@ -4077,12 +4107,31 @@ int RunServer(const ServerConfig & config) {
     std::condition_variable maintenance_cv;
     bool stop_maintenance = false;
 
+    const bool cpu = facade_->backendKind() == BackendKind::kCpu;
+    const unsigned int hardware_threads = std::thread::hardware_concurrency();
+    const unsigned int workers = hardware_threads == 0 ? 4 : std::max(2U, hardware_threads);
+    CpuAdmission admission;
+    // Leave a worker available to reject overload and handle control requests.
+    CpuAdmission sync_workers(static_cast<int>(std::min<unsigned int>(workers - 1, kCpuCapacity)));
+    std::unique_ptr<JobPool> cpu_jobs;
+    if (cpu) cpu_jobs = std::make_unique<JobPool>(1, kCpuCapacity - 1);
+    auto submit_background = [&](const std::string &id, std::function<void()> work) {
+        if (cpu_jobs) return cpu_jobs->Submit(id, std::move(work));
+        std::thread(std::move(work)).detach();
+        return OkStatus();
+    };
+    auto reserve_request = [&](HttpResponse &response, CpuAdmission::Slot &slot,
+                               CpuAdmission::Slot *sync = nullptr) {
+        if (!cpu) return true;
+        slot = admission.TryReserve();
+        if (slot && (!sync || (*sync = sync_workers.TryReserve()))) return true;
+        SetErrorResponse(response, Status(StatusCode::kResourceExhausted,
+                                          "CPU inference queue is full"), 503);
+        return false;
+    };
+
     HttpServer server;
-    {
-        const unsigned int hardware_threads = std::thread::hardware_concurrency();
-        const std::size_t workers = hardware_threads == 0U ? 4U : static_cast<std::size_t>(hardware_threads);
-        server.set_thread_pool_size(workers, kHttpWorkerQueueLimit);
-    }
+    server.set_thread_pool_size(workers, cpu ? kHttpWorkerQueueLimit : 64);
     server.set_keep_alive_max_count(100);
     server.set_keep_alive_timeout(5);
     server.set_read_timeout(30, 0);
@@ -5253,7 +5302,6 @@ int RunServer(const ServerConfig & config) {
                                 const DumpConfig & dump_cfg,
                                 ServerAsrFacade * facade) {
         RT_LOG("AsrWorkerLoop sid=%s enter", session->id.c_str());
-        qwen_verbose = realtime_model->verbosity();
         bool gpuPipeline = live_ctx == nullptr;
         std::uint64_t gpuSessionId = 0;
 
@@ -5386,6 +5434,7 @@ int RunServer(const ServerConfig & config) {
                     }
                 }
             } else if (!gpuPipeline) {
+                std::lock_guard<std::mutex> inference(facade->cpu_inference);
                 char * raw = qwen_transcribe_audio(live_ctx, seg.samples.data(), n_samples);
                 RT_LOG("AsrWorkerLoop sid=%s qwen_transcribe_audio RETURNED", session->id.c_str());
                 if (raw != nullptr) {
@@ -5702,6 +5751,7 @@ int RunServer(const ServerConfig & config) {
                        if (segRes.status.ok()) drain_text = segRes.text;
                    }
                } else if (live_ctx) {
+                   std::lock_guard<std::mutex> inference(facade->cpu_inference);
                    char * raw = qwen_transcribe_audio(
                        live_ctx, drain_audio.data(), n_drain);
                    if (raw != nullptr) {
@@ -5939,16 +5989,13 @@ int RunServer(const ServerConfig & config) {
 
         const float stream_chunk_sec = RealtimeStreamChunkSeconds(realtime_policy);
         const int stream_max_new_tokens = RealtimeStreamMaxNewTokens(realtime_policy);
-        const int verbosity = realtime_model->verbosity();
 
         worker->thread = std::thread([
             capture,
             worker_ptr = worker.get(),
             live_ctx,
             stream_chunk_sec,
-            stream_max_new_tokens,
-            verbosity]() {
-            qwen_verbose = verbosity;
+            stream_max_new_tokens]() {
             live_ctx->segment_sec = 30.0f;
             live_ctx->past_text_conditioning = 1;
             live_ctx->stream_chunk_sec = stream_chunk_sec;
@@ -6020,6 +6067,8 @@ int RunServer(const ServerConfig & config) {
         RT_LOG("CreateRealtimeSession enter model=%s lang=%s", model_id.c_str(), language.c_str());
 
         auto session = std::make_shared<RealtimeSession>();
+        if (cpu && !(session->slot = admission.TryReserve()))
+            return Status(StatusCode::kResourceExhausted, "CPU inference queue is full");
         session->id = std::to_string(session_counter.fetch_add(1));
         session->model = std::move(model_id);
         session->language = std::move(language);
@@ -6226,8 +6275,10 @@ int RunServer(const ServerConfig & config) {
                      vadText += s;
                  }
              }
-      std::thread([ssn, sid, lang, bm = batch_model, audioCopy = std::move(audioCopy),
+             const Status submitted = submit_background(sid,
+                 [ssn, sid, lang, bm = batch_model, audioCopy = std::move(audioCopy),
                              vadText = std::move(vadText)]() mutable {
+                    std::lock_guard<std::mutex> inference(bm->cpu_inference);
                     InferHandle rHandle = bm->createInferHandle();
                     qwen_ctx_t * reconcile_ctx = rHandle.nativeCtx;
                   if (reconcile_ctx && audioCopy.size() > 1024) {
@@ -6286,7 +6337,8 @@ int RunServer(const ServerConfig & config) {
                    } else if (reconcile_ctx) {
                        bm->releaseInferHandle(rHandle);
                    }
-              }).detach();
+              });
+             if (!submitted.ok()) return Status(StatusCode::kResourceExhausted, submitted.message());
          }
 
          return OkStatus();
@@ -6407,6 +6459,8 @@ int RunServer(const ServerConfig & config) {
             return;
         }
 
+        CpuAdmission::Slot slot, worker;
+        if (!reserve_request(response, slot, &worker)) return;
         PreparedAudioInput prepared;
         const Status prepare_status = PrepareUploadedAudio(*file, &prepared);
         if (!prepare_status.ok()) {
@@ -6447,6 +6501,8 @@ int RunServer(const ServerConfig & config) {
             return;
         }
 
+        CpuAdmission::Slot slot;
+        if (!reserve_request(response, slot)) return;
         PreparedAudioInput prepared;
         const Status prepare_status = PrepareUploadedAudio(*file, &prepared);
         if (!prepare_status.ok()) {
@@ -6466,7 +6522,10 @@ int RunServer(const ServerConfig & config) {
 
         const std::string job_id = job.id;
         const std::shared_ptr<std::atomic<bool>> cancel_flag = job.cancel_flag;
-        std::thread([&, prepared, options, job_id, cancel_flag]() mutable {
+        const Status submitted = submit_background(job_id,
+            [&, prepared, options, job_id, cancel_flag, slot]() mutable {
+            std::unique_lock<std::mutex> inference(batch_model->cpu_inference, std::defer_lock);
+            if (cpu) inference.lock();
             bool cancel_before_start = false;
             {
                 std::lock_guard<std::mutex> lock(jobs_mu);
@@ -6709,7 +6768,14 @@ int RunServer(const ServerConfig & config) {
                     current.tokens = current.token_count;
                 }
             }
-        }).detach();
+        });
+        if (!submitted.ok()) {
+            CleanupPreparedAudio(&prepared);
+            std::lock_guard<std::mutex> lock(jobs_mu);
+            jobs.erase(job_id);
+            SetErrorResponse(response, submitted, 503);
+            return;
+        }
 
         response.status = 202;
         SetJsonResponse(response, BuildJobJson(job));
@@ -6784,6 +6850,8 @@ int RunServer(const ServerConfig & config) {
             return;
         }
 
+        CpuAdmission::Slot slot, worker;
+        if (!reserve_request(response, slot, &worker)) return;
         PreparedAudioInput prepared;
         const Status prepare_status = PrepareUploadedAudio(*file, &prepared);
         if (!prepare_status.ok()) {
@@ -6824,6 +6892,8 @@ int RunServer(const ServerConfig & config) {
             return;
         }
 
+        CpuAdmission::Slot slot, worker;
+        if (!reserve_request(response, slot, &worker)) return;
         PreparedAudioInput prepared;
         const Status prepare_status = PrepareAudioLocator(options.audio_locator, &prepared);
         if (!prepare_status.ok()) {
@@ -7457,6 +7527,13 @@ int RunServer(const ServerConfig & config) {
         }
 
         auto capture = std::make_shared<HostCaptureSession>();
+        // The host capture call stays in the decoder until stop. Never
+        // let queued requests block all HTTP workers needed for stop.
+        if (cpu && !(capture->slot = admission.TryReserve(kCpuCapacity))) {
+            SetErrorResponse(response, Status(StatusCode::kResourceExhausted,
+                                              "CPU inference is busy"), 503);
+            return;
+        }
         capture->id = std::to_string(session_counter.fetch_add(1));
         capture->device = device;
         capture->backend = selected_backend;
@@ -7591,6 +7668,7 @@ int RunServer(const ServerConfig & config) {
                  config.host.c_str(), config.port, config.verbosity,
                  config.verbosity == 0 ? ", quiet mode" : "");
     const bool ok = server.listen(config.host, config.port);
+    if (cpu_jobs) cpu_jobs->Shutdown();
     {
         std::lock_guard<std::mutex> lock(maintenance_mu);
         stop_maintenance = true;

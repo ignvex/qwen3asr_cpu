@@ -59,6 +59,7 @@ void JobPool::WorkerLoop() {
   while (queue_.WaitForItem(&item)) {
     if (item.work) {
       item.work();
+      item.work = {};  // Release captured resources before waiting for the next job.
     }
     queue_.NotifyCompleted();
     // Wake WaitForIdle: the predicate re-checks pending_count() and
