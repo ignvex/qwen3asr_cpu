@@ -135,7 +135,7 @@ curl -X POST http://localhost:8080/v1/chat/completions -H "Content-Type: applica
 | `--host` | `127.0.0.1` | 监听地址 |
 | `--port` | `8080` | HTTP 端口 |
 | `--ui-dir` | `ui` | UI 静态资源 |
-| `--threads` | 0=auto | 推理线程 |
+| `--threads` | 0 | 0 使用环境配置，未设置时用 4 线程 |
 | `--temperature` | -1.0=auto | 采样温度 |
 | `--verbosity` | 0 | 日志级别 |
 
@@ -147,15 +147,18 @@ curl -X POST http://localhost:8080/v1/chat/completions -H "Content-Type: applica
 | `QASR_REALTIME_MODEL_DIR` | (空) | realtime 模型；空 = 与 batch 共享 |
 | `QASR_PORT` | `19991` | HTTP 端口 |
 | `QASR_HTTPS_PORT` | `19992` | HTTPS 端口 |
-| `QASR_THREADS` | 0=auto | 推理线程 |
+| `QASR_THREADS` | 0 | Linux 启动脚本传给 `--threads` 的值 |
+| `QWEN_ASR_THREADS` | 未设置 | CPU 推理线程上限，正整数，显式设置后也限制 `--threads` 和各阶段线程数 |
 | `QASR_VERBOSITY` | 0 | 日志级别 |
 | `QASR_VAD_MODEL` | auto | Silero VAD ONNX 模型路径 |
-| `OPENBLAS_NUM_THREADS` | 0=auto | OpenBLAS 线程数 |
+| `OPENBLAS_NUM_THREADS` | auto | OpenBLAS 初始线程数，加载模型时与推理线程数同步 |
 | `QWEN_RUNTIME_PROFILE` | `balanced` | `balanced` / `realtime` / `offline` / `edge_lowmem` |
 | `QWEN_DEC_PREFILL_QKV_PERSIST` | 0 | 1=QKV 权重常驻内存 |
 | `QWEN_DEC_PREFILL_QKV_BUDGET_MB` | 512 | QKV 预分配上限 |
 | `QWEN_BF16_CACHE_MB` | 0=off | encoder BF16 权重缓存 |
 | `QWEN_SILERO_VAD_MODEL` | (空) | VAD ONNX 路径 |
+
+CPU 服务每次执行一个推理任务。同步、异步和实时会话共享 33 个名额，满载时返回 HTTP 503。同步转写还会留出至少一个 HTTP 工作线程处理其他请求。主机采集会持续占用解码器，运行期间独占全部名额。异步任务结束或取消并出队后释放名额。短于 300 ms 的全零 PCM 在离线转写时直接返回空文本。
 
 ## 性能
 
@@ -164,7 +167,7 @@ curl -X POST http://localhost:8080/v1/chat/completions -H "Content-Type: applica
 | 配置 | RTF |
 |------|-----|
 | OpenBLAS 8 线程, balanced | ~0.3-0.5 |
-| OPENBLAS_NUM_THREADS=8, QWEN_RUNTIME_PROFILE=balanced | 推荐 |
+| QWEN_ASR_THREADS=8, QWEN_RUNTIME_PROFILE=balanced | 推荐 |
 
 ### CUDA (DGX Spark / GB10, sm_121)
 
@@ -173,6 +176,23 @@ curl -X POST http://localhost:8080/v1/chat/completions -H "Content-Type: applica
 | 0.6B short (3s) | 1437 ms | 862 ms | 1.67x |
 | 1.7B short (3s) | 2190 ms | 1479 ms | 1.48x |
 | 0.6B long (28.8min) | — | 165 s (RTF 10.5x) | ~10x |
+
+### Linux CPU 回归验证
+
+在仓库根目录执行，使用单声道 16 kHz PCM16 WAV 和关闭 oneDNN 的 Release 构建。将 `BASE_BUILD` 和 `NEW_BUILD` 指向基线和当前版本的构建目录，设置 `MODEL`、`WAV`。前端脚本用 Git 中的基线源码计算旧版特征。完整转写测试通过 GNU ld 记录每次解码的 Token ID，耗时输出到 stderr。
+
+```bash
+python3 tests/mel_regression.py 9ddbb46 "$WAV"
+export OPENBLAS_NUM_THREADS=4 QWEN_ASR_THREADS=4
+for build in "$BASE_BUILD" "$NEW_BUILD"; do
+    cc -O3 -Isrc/backend/qwen_cpu tests/asr_regression.c -Wl,--wrap=qwen_decoder_forward \
+        "$build/libqasr_cpu_c.a" -lopenblas -lm -pthread -o "$build/asr_regression"
+    "$build/asr_regression" "$MODEL" "$WAV" > "$build/offline.txt"
+    "$build/asr_regression" "$MODEL" "$WAV" stream > "$build/stream.txt"
+done
+diff -u "$BASE_BUILD/offline.txt" "$NEW_BUILD/offline.txt"
+diff -u "$BASE_BUILD/stream.txt" "$NEW_BUILD/stream.txt"
+```
 
 ## 项目结构
 
