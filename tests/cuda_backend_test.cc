@@ -104,8 +104,11 @@ QASR_TEST(CudaBackendEncodeMelNeedsEncoder) {
     int out_tokens = 0;
     auto status = backend.EncodeMel(nullptr, nullptr, 0, nullptr, out_tokens);
     QASR_EXPECT(!status.ok());
-    /* EncoderForward requires encoder_ready + valid session; fails with kFailedPrecondition */
+#ifdef QASR_CUDA_BACKEND_ENABLED
     QASR_EXPECT_EQ(status.code(), qasr::StatusCode::kFailedPrecondition);
+#else
+    QASR_EXPECT_EQ(status.code(), qasr::StatusCode::kUnimplemented);
+#endif
 }
 
 QASR_TEST(CudaBackendDecoderPrefillNeedsWeights) {

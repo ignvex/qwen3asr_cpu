@@ -449,13 +449,15 @@ if(QASR_ENABLE_TESTS)
         tests/audit_bug_replay_scheduler_race_test.cc
         tests/audit_bug_replay_integer_overflow_test.cc
         tests/audit_bug_replay_c_alloc_test.cc
-        tests/audit_bug_replay_gpu_diagnose_test.cc
         tests/threads_per_block_benchmark.cc
         tests/threads_per_block_compliance_test.cc
         tests/sentence_boundary_test.cc
     )
 
     if(QASR_ENABLE_CPU_BACKEND)
+        if(QASR_CUDA_BACKEND_AVAILABLE)
+            list(APPEND QASR_UNIT_TEST_SOURCES tests/audit_bug_replay_gpu_diagnose_test.cc)
+        endif()
         list(APPEND QASR_UNIT_TEST_SOURCES tests/qwen_cpu_kernels_test.cc)
         list(APPEND QASR_UNIT_TEST_SOURCES tests/onednn_int8_test.cc)
         list(APPEND QASR_UNIT_TEST_SOURCES tests/engine_v2_test.cc)
