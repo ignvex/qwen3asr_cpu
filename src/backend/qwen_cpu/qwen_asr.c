@@ -299,6 +299,7 @@ static int detect_config(qwen_ctx_t *ctx) {
  * ======================================================================== */
 
 qwen_ctx_t *qwen_load(const char *model_dir) {
+    qwen_ensure_threads();
     qwen_ctx_t *ctx = (qwen_ctx_t *)calloc(1, sizeof(qwen_ctx_t));
     if (!ctx) return NULL;
     snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);

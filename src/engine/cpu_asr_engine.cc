@@ -4,12 +4,14 @@
 
 extern "C" {
 #include "qwen_asr.h"
+#include "qwen_asr_kernels.h"
 }
 
 namespace qasr {
 
 Status CpuAsrEngine::LoadModel(const V2EngineConfig & config) {
     config_ = config;
+    qwen_set_threads(config.threads);
     backend_ = std::make_shared<CpuBackend>();
     auto status = backend_->PrepareWeights(config_.model_dir);
     if (!status.ok()) {

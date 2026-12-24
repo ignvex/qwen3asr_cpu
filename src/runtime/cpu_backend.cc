@@ -24,8 +24,7 @@ public:
             qwen_free(ctx_);
             ctx_ = nullptr;
         }
-        const int n = threads > 0 ? threads : qwen_get_num_cpus();
-        qwen_set_threads(n);
+        qwen_set_threads(threads);
         ctx_ = qwen_load(model_dir.c_str());
         if (!ctx_) {
             return Status(StatusCode::kInternal, "qwen_load failed for: " + model_dir);

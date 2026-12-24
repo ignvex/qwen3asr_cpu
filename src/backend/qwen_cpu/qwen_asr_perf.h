@@ -64,6 +64,8 @@ void qwen_float_arena_free(qwen_float_arena_t *arena);
 
 double qwen_perf_now_ms(void);
 
+/* Configure the process-wide CPU pools before model loading. */
+void qwen_ensure_threads(void);
 int qwen_get_prefill_threads(void);
 int qwen_get_decode_threads(void);
 void qwen_set_thread_policy_override(int prefill_threads, int decode_threads);

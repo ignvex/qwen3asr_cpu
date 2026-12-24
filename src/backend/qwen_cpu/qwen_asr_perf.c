@@ -29,9 +29,6 @@
 #define QWEN_DEC_PREFILL_QKV_BUDGET_MB_DEFAULT 512ULL
 #define QWEN_DEC_PREFILL_GATE_UP_BUDGET_MB_DEFAULT 0ULL
 
-void qwen_set_threads(int n);
-int qwen_get_num_cpus(void);
-int qwen_get_threads(void);
 
 typedef struct {
     qwen_enc_qkv_policy_t policy;
@@ -411,8 +408,31 @@ static void ensure_qkv_policy_config(void) {
     g_qkv_policy_config.initialized = 1;
 }
 
+static int thread_limit;
+static int explicit_limit;
+
+void qwen_set_threads(int requested) {
+    if (qwen_is_bg_thread()) return;
+    int limit = parse_positive_env("QWEN_ASR_THREADS", 0);
+    explicit_limit = limit;
+    int n = requested > 0 ? requested : (limit > 0 ? limit : 4);
+    if (limit > 0 && n > limit) n = limit;
+    int cpus = qwen_get_num_cpus();
+    if (n > cpus) n = cpus;
+    thread_limit = n < QWEN_MAX_THREADS ? n : QWEN_MAX_THREADS;
+    qwen_resize_thread_pool(thread_limit);
+}
+
+void qwen_ensure_threads(void) {
+    if (!thread_limit) qwen_set_threads(0);
+}
+
 static int clamp_threads(int threads) {
     int max_threads = qwen_get_num_cpus();
+    /* Explicit benchmark policy overrides can exceed the default of four,
+     * but never the operator's environment cap. */
+    if (explicit_limit > 0 && explicit_limit < max_threads) max_threads = explicit_limit;
+    if (max_threads > QWEN_MAX_THREADS) max_threads = QWEN_MAX_THREADS;
     if (threads <= 0) {
         return 0;
     }
@@ -422,6 +442,10 @@ static int clamp_threads(int threads) {
     return threads;
 }
 
+static int clamp_inference_threads(int n) {
+    return thread_limit && n > thread_limit ? thread_limit : clamp_threads(n);
+}
+
 int qwen_get_prefill_threads(void) {
     ensure_qkv_policy_config();
 
@@ -429,17 +453,17 @@ int qwen_get_prefill_threads(void) {
         return clamp_threads(g_qkv_policy_config.override_prefill_threads);
     }
     if (g_qkv_policy_config.prefill_threads > 0) {
-        return clamp_threads(g_qkv_policy_config.prefill_threads);
+        return clamp_inference_threads(g_qkv_policy_config.prefill_threads);
     }
 #if defined(USE_OPENBLAS)
     {
         int openblas_threads = openblas_get_num_threads();
         if (openblas_threads > 0) {
-            return clamp_threads(openblas_threads);
+            return clamp_inference_threads(openblas_threads);
         }
     }
 #endif
-    return clamp_threads(qwen_get_threads());
+    return clamp_inference_threads(qwen_get_threads());
 }
 
 int qwen_get_decode_threads(void) {
@@ -449,13 +473,14 @@ int qwen_get_decode_threads(void) {
         return clamp_threads(g_qkv_policy_config.override_decode_threads);
     }
     if (g_qkv_policy_config.decode_threads > 0) {
-        return clamp_threads(g_qkv_policy_config.decode_threads);
+        return clamp_inference_threads(g_qkv_policy_config.decode_threads);
     }
-    return clamp_threads(qwen_get_threads());
+    return clamp_inference_threads(qwen_get_threads());
 }
 
 void qwen_set_thread_policy_override(int prefill_threads, int decode_threads) {
     ensure_qkv_policy_config();
+    if (!thread_limit) explicit_limit = parse_positive_env("QWEN_ASR_THREADS", 0);
     g_qkv_policy_config.override_prefill_threads = clamp_threads(prefill_threads);
     g_qkv_policy_config.override_decode_threads = clamp_threads(decode_threads);
 }
@@ -473,7 +498,7 @@ void qwen_apply_prefill_thread_policy(void) {
 
     int prefill_threads = qwen_get_prefill_threads();
     if (prefill_threads > 0) {
-        qwen_set_threads(prefill_threads);
+        qwen_resize_thread_pool(prefill_threads);
     }
 #if defined(USE_OPENBLAS)
     if (prefill_threads > 0 && openblas_get_num_threads() != prefill_threads) {
@@ -485,7 +510,7 @@ void qwen_apply_prefill_thread_policy(void) {
 void qwen_apply_decode_thread_policy(void) {
     int decode_threads = qwen_get_decode_threads();
     if (decode_threads > 0) {
-        qwen_set_threads(decode_threads);
+        qwen_resize_thread_pool(decode_threads);
     }
 }
 

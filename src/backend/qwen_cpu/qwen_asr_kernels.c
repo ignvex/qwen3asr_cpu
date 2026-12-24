@@ -97,7 +97,6 @@ const char *qwen_get_runtime_kernel_backend_name(void) {
  * Thread Pool
  * ======================================================================== */
 
-#define QWEN_MAX_THREADS 16
 
 typedef void (*parallel_fn_t)(int tid, int n_threads, void *arg);
 
@@ -238,14 +237,19 @@ static DWORD WINAPI worker_loop(LPVOID arg) {
     }
 }
 
-void qwen_set_threads(int n) {
+void qwen_resize_thread_pool(int n) {
     if (tl_bg_thread) return;  /* bg thread must not touch the global pool */
     if (n < 1) n = 1;
     if (n > QWEN_MAX_THREADS) n = QWEN_MAX_THREADS;
 
     tp_init_once();
 
-    if (tp.n_threads == n) return;
+    if (tp.n_threads == n) {
+#if defined(USE_OPENBLAS)
+        if (openblas_get_num_threads() != n) openblas_set_num_threads(n);
+#endif
+        return;
+    }
 
     /* Shutdown existing workers */
     if (tp.n_threads > 1) {
@@ -381,12 +385,17 @@ static void *worker_loop(void *arg) {
     }
 }
 
-void qwen_set_threads(int n) {
+void qwen_resize_thread_pool(int n) {
     if (tl_bg_thread) return;  /* bg thread must not touch the global pool */
     if (n < 1) n = 1;
     if (n > QWEN_MAX_THREADS) n = QWEN_MAX_THREADS;
 
-    if (tp.n_threads == n) return;
+    if (tp.n_threads == n) {
+#if defined(USE_OPENBLAS)
+        if (openblas_get_num_threads() != n) openblas_set_num_threads(n);
+#endif
+        return;
+    }
 
     /* Shutdown existing workers */
     if (tp.n_threads > 1) {

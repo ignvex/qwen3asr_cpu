@@ -414,8 +414,7 @@ AsrRunResult RunAsrSegmented(const AsrRunOptions & options) {
     qwen_verbose = options.verbosity;
     qwen_monitor = 0;
 
-    const int n_threads = options.threads > 0 ? options.threads : qwen_get_num_cpus();
-    qwen_set_threads(n_threads);
+    qwen_set_threads(options.threads);
 
     qwen_ctx_t * ctx = qwen_load(options.model_dir.c_str());
     if (ctx == nullptr) {
@@ -531,8 +530,7 @@ AsrRunResult RunAsrSegmentedStreaming(const AsrRunOptions & options,
     qwen_verbose = options.verbosity;
     qwen_monitor = 0;
 
-    const int n_threads = options.threads > 0 ? options.threads : qwen_get_num_cpus();
-    qwen_set_threads(n_threads);
+    qwen_set_threads(options.threads);
 
     qwen_ctx_t * ctx = qwen_load(options.model_dir.c_str());
     if (!ctx) {

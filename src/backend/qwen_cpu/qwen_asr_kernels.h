@@ -232,9 +232,13 @@ float qwen_l1_norm_f32(const float *x, int n);
  * Threading
  * ======================================================================== */
 
-/* Set number of threads for parallel operations (default: 1).
+#define QWEN_MAX_THREADS 16
+
+/* Set inference threads (0 = QWEN_ASR_THREADS or 4).
  * Creates a persistent thread pool. Call before inference. */
 void qwen_set_threads(int n);
+/* Internal phase changes do not change the configured inference limit. */
+void qwen_resize_thread_pool(int n);
 
 /* Get current thread pool size */
 int qwen_get_threads(void);

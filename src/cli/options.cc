@@ -246,7 +246,7 @@ std::string BuildCliUsage(std::string_view program_name) {
     usage += "  --align                        启用词级强制对齐 (生成更精确的字幕时间戳)\n";
     usage += "  --aligner-model-dir <dir>      ForcedAligner 模型目录\n\n";
     usage += "推理选项 / Inference:\n";
-    usage += "  --threads <n>                  CPU 线程数 (默认: 自动检测)\n";
+    usage += "  --threads <n>                  CPU 线程数 (默认: QWEN_ASR_THREADS 或 4)\n";
     usage += "  --language <lang>              强制语言 (如 Chinese, English)\n";
     usage += "  --prompt <text>                提示文本 (引导识别风格)\n";
     usage += "  --temperature <float>          采样温度 (默认: auto, 0=贪心, >0=采样)\n\n";
